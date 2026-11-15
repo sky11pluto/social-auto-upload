@@ -1087,7 +1087,16 @@ async def douyin_cookie_gen(
         result = _build_login_result(False, "failed", "抖音登录失败", account_file)
         try:
             page = await context.new_page()
-            await page.goto("https://creator.douyin.com/")
+            # creator 页常有持续请求，等 load 易 30s 超时；与发布页一致用 domcontentloaded
+            await page.goto(
+                "https://creator.douyin.com/",
+                wait_until="domcontentloaded",
+                timeout=180000,
+            )
+            try:
+                await page.wait_for_load_state("networkidle", timeout=15000)
+            except Exception:
+                pass
             original_url = page.url
             qrcode_info = await _save_douyin_qrcode(page, account_file, qrcode_callback=qrcode_callback)
             qrcode_path = Path(qrcode_info["image_path"]) if qrcode_info.get("image_path") else None
@@ -2484,6 +2493,7 @@ class DouYinVideo(DouYinBaseUploader):
         collection_name: str | None = None,
         collection_id: str | None = None,
         visibility: str = "public",
+        associate_hotspot: bool = True,
     ):
         super().__init__(
             publish_date=publish_date,
@@ -2509,6 +2519,8 @@ class DouYinVideo(DouYinBaseUploader):
         if vis not in {"public", "friends", "private"}:
             vis = "public"
         self.visibility = vis
+        # 发布页「关联热点」：打开下拉后从「全部热点」随机选一条
+        self.associate_hotspot = bool(associate_hotspot)
 
     async def _select_douyin_collection(self, page: Page) -> bool:
         """
@@ -2699,6 +2711,138 @@ class DouYinVideo(DouYinBaseUploader):
                 _msg("⚠️", f"合集选择后未检测到选中态: {exc}")
             )
             return False
+
+    async def set_associated_hotspot(self, page: Page) -> bool:
+        """发布页「关联热点」：点开后从「全部热点」列表随机选一条。
+
+        失败仅告警，不阻断发布（该字段非硬门槛；列表为空/改版时跳过）。
+        """
+        if not getattr(self, "associate_hotspot", True):
+            douyin_logger.info(_msg("🔥", "已关闭关联热点，跳过"))
+            return False
+
+        douyin_logger.info(_msg("🔥", "小人正在打开关联热点并随机选择"))
+        # 1) 打开下拉：优先点占位文案「点击输入热点词」
+        opened = False
+        for trigger in (
+            page.get_by_placeholder("点击输入热点词"),
+            page.get_by_text("点击输入热点词", exact=True).first,
+            page.locator("div:has-text('关联热点')").get_by_text("点击输入热点词").first,
+            page.locator(
+                "div:has-text('关联热点') input, "
+                "div:has-text('关联热点') [class*='select'], "
+                "div:has-text('关联热点') [class*='input']"
+            ).first,
+        ):
+            try:
+                if await trigger.count() == 0:
+                    continue
+                loc = trigger.first if hasattr(trigger, "first") else trigger
+                if not await loc.is_visible():
+                    continue
+                await loc.scroll_into_view_if_needed(timeout=3_000)
+                await loc.click(timeout=5_000)
+                opened = True
+                break
+            except Exception:
+                continue
+
+        if not opened:
+            # 点「关联热点」标签旁区域兜底
+            try:
+                label = page.get_by_text("关联热点", exact=True).first
+                if await label.count() and await label.is_visible():
+                    box = await label.bounding_box()
+                    if box:
+                        await page.mouse.click(
+                            box["x"] + box["width"] + 80,
+                            box["y"] + box["height"] / 2,
+                        )
+                        opened = True
+            except Exception:
+                pass
+
+        if not opened:
+            douyin_logger.warning(_msg("⚠️", "未找到「关联热点」输入框，跳过"))
+            return False
+
+        await page.wait_for_timeout(900)
+        try:
+            await page.get_by_text("全部热点", exact=False).first.wait_for(
+                state="visible", timeout=12_000
+            )
+        except Exception:
+            douyin_logger.warning(_msg("⚠️", "关联热点下拉未出现「全部热点」，跳过"))
+            try:
+                await page.keyboard.press("Escape")
+            except Exception:
+                pass
+            return False
+
+        # 2) 在可见列表里找带「在看」的条目，随机点一条（限前 30 条）
+        try:
+            pick = await page.evaluate(
+                """() => {
+                  const re = /([\\d.]+)\\s*(万|亿)?在看/;
+                  const seen = new Set();
+                  const hits = [];
+                  for (const el of document.querySelectorAll('div, li, a')) {
+                    if (!(el instanceof HTMLElement)) continue;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden') continue;
+                    const t = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                    if (!t || t.length < 4 || t.length > 72) continue;
+                    if (!re.test(t)) continue;
+                    if (t.includes('全部热点') || t.includes('关联热点') || t.includes('点击输入')) continue;
+                    // 跳过包了很多子「在看」的容器
+                    let childHits = 0;
+                    for (const c of el.querySelectorAll('div, li, a')) {
+                      const ct = (c.innerText || '').replace(/\\s+/g, ' ').trim();
+                      if (re.test(ct) && c !== el) childHits += 1;
+                      if (childHits > 2) break;
+                    }
+                    if (childHits > 2) continue;
+                    const key = t.slice(0, 48);
+                    if (seen.has(key)) continue;
+                    seen.add(key);
+                    hits.push(el);
+                    if (hits.length >= 40) break;
+                  }
+                  if (!hits.length) return { ok: false, msg: 'empty' };
+                  const pool = hits.slice(0, 30);
+                  const idx = Math.floor(Math.random() * pool.length);
+                  const el = pool[idx];
+                  const title = (el.innerText || '').split('\\n')[0].trim().slice(0, 40);
+                  el.scrollIntoView({ block: 'center', inline: 'nearest' });
+                  el.click();
+                  return { ok: true, title, total: hits.length, idx };
+                }"""
+            )
+        except Exception as exc:
+            douyin_logger.warning(_msg("⚠️", f"关联热点随机选择异常: {exc}"))
+            return False
+
+        if not pick or not pick.get("ok"):
+            douyin_logger.warning(_msg("⚠️", "关联热点列表为空或无法点击，跳过"))
+            try:
+                await page.keyboard.press("Escape")
+            except Exception:
+                pass
+            return False
+
+        await page.wait_for_timeout(500)
+        title = str(pick.get("title") or "").strip() or "?"
+        total = int(pick.get("total") or 0)
+        douyin_logger.success(
+            _msg("🥳", f"已随机关联热点「{title}」（候选 {total} 条）")
+        )
+        # 避免残留下拉挡住后续「谁可以看/发布」
+        try:
+            await page.keyboard.press("Escape")
+            await page.wait_for_timeout(200)
+        except Exception:
+            pass
+        return True
 
     async def set_visibility(self, page: Page) -> bool:
         """发布页设置「谁可以看」：public→公开 / friends→好友可见 / private→仅自己可见。
@@ -3633,6 +3777,12 @@ class DouYinVideo(DouYinBaseUploader):
 
         if self.publish_strategy == DOUYIN_PUBLISH_STRATEGY_SCHEDULED and self.publish_date != 0:
             await self.set_schedule_time_douyin(page, self.publish_date)
+
+        # 关联热点：从「全部热点」随机选一条（失败不阻断）
+        try:
+            await self.set_associated_hotspot(page)
+        except Exception as exc:
+            douyin_logger.warning(_msg("⚠️", f"关联热点失败（继续发布）: {exc}"))
 
         # 谁可以看（公开 / 好友可见 / 仅自己可见）
         try:
