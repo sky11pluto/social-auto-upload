@@ -173,12 +173,33 @@ async def _douyin_upload_button_visible(page: Page) -> bool:
         return False
 
 
+async def _douyin_upload_status_js(page: Page) -> str:
+    """用单次 JS 探测上传态，避免大文件上传中 locator 轮询把 CDP 卡死。
+
+    返回: failed / done / uploading
+    """
+    return await page.evaluate(
+        """() => {
+            const body = document.body ? (document.body.innerText || '') : '';
+            if (/上传失败/.test(body)) return 'failed';
+            // 成功态：出现「重新上传」且无「上传失败」（失败文案也含「重新上传」）
+            if (/重新上传/.test(body) && !/上传失败/.test(body)) return 'done';
+            if (/上传完成|上传成功/.test(body)) return 'done';
+            return 'uploading';
+        }"""
+    )
+
+
 async def _douyin_video_upload_failed(page: Page) -> bool:
     """视频是否上传失败。
 
     注意：失败态文案常为「上传失败，重新上传」，也含「重新上传」，
     绝不可仅凭「重新上传」判定成功。
     """
+    try:
+        return (await _douyin_upload_status_js(page)) == "failed"
+    except Exception:
+        pass
     try:
         failed = page.get_by_text(re.compile(r"上传失败"))
         n = await failed.count()
@@ -209,10 +230,37 @@ _TOAST_SELECTORS = (
 )
 
 # 平台拦截/失败类提示关键词（避免误抓普通说明文案）
+# 注意：勿单独用「上限」——昵称如「今天上限明天回」会误伤
 _TOAST_FAIL_HINT = re.compile(
-    r"(抱歉|上限|失败|请明天|验证|异常|不可|不允许|无法|审核|限制|"
-    r"达到|次数|违规|封禁|登录|过期|稍后|重试|未通过|禁止)"
+    r"(抱歉|失败|请明天|验证|异常|不可|不允许|无法|审核|限制|"
+    r"达到|次数|违规|封禁|登录|过期|稍后|重试|未通过|禁止|"
+    r"日发布上限|日投稿上限|投稿上限|发布上限)"
 )
+# 文案兜底：须贴近真实投稿上限语境，勿用裸「今天.*上限」
+_TOAST_TEXT_FALLBACK = re.compile(
+    r"(抱歉|投稿次数|请明天再试|发布失败|上传失败|"
+    r"(?:今天|今日).{0,12}投稿.{0,12}上限|"
+    r"投稿.{0,12}(?:达到|已达|已到).{0,8}上限|"
+    r"日发布上限|日投稿上限)"
+)
+# 账号资料/@昵称里偶发「上限」等词，不当作拦截 toast
+_TOAST_REAL_FAIL_HINT = re.compile(
+    r"(抱歉|失败|投稿|发布失败|上传失败|无法|不允许|审核|违规|封禁|"
+    r"验证|登录|过期|限制|次数|达到|已达|已到|请明天|日发|日投)"
+)
+
+
+def _is_spurious_platform_toast_text(text: str) -> bool:
+    """账号昵称 / 页眉 @名 等，勿当成平台拦截 toast。"""
+    t = re.sub(r"\s+", " ", (text or "").strip())
+    if not t:
+        return True
+    # 例：@轻轻 (有关必回 今天上限明天回)
+    if t.startswith("@") and not _TOAST_REAL_FAIL_HINT.search(t):
+        return True
+    if "上限" in t and not _TOAST_REAL_FAIL_HINT.search(t):
+        return True
+    return False
 
 
 def _format_douyin_platform_tip(raw: str) -> str:
@@ -250,9 +298,7 @@ async def _douyin_read_platform_toast(page: Page) -> str:
 
     # 文案兜底：常见拦截提示不一定挂在 toast class 上
     try:
-        hit = page.get_by_text(
-            re.compile(r"抱歉|投稿次数|今天.*上限|请明天再试|发布失败|上传失败")
-        )
+        hit = page.get_by_text(_TOAST_TEXT_FALLBACK)
         n = await hit.count()
         for i in range(min(n, 6)):
             loc = hit.nth(i)
@@ -271,6 +317,8 @@ async def _douyin_read_platform_toast(page: Page) -> str:
     for text in candidates:
         if len(text) > 240:
             continue
+        if _is_spurious_platform_toast_text(text):
+            continue
         if _TOAST_FAIL_HINT.search(text):
             return text
     return ""
@@ -278,6 +326,10 @@ async def _douyin_read_platform_toast(page: Page) -> str:
 
 async def _douyin_video_upload_succeeded(page: Page) -> bool:
     """视频上传成功：出现可重新上传入口，且页面无「上传失败」。"""
+    try:
+        return (await _douyin_upload_status_js(page)) == "done"
+    except Exception:
+        pass
     if await _douyin_video_upload_failed(page):
         return False
     try:
@@ -1932,6 +1984,9 @@ class DouYinBaseUploader(BaseVideoUploader):
             )
             return False
 
+        # 发布页灰标「任务异常」：不可挂载，抛给上层打停用标
+        await self._raise_if_xingtu_card_abnormal(card, query)
+
         via = await self._click_xingtu_card_radio(page, modal, card)
         if via and await self._modal_radio_really_checked(modal):
             douyin_logger.info(_msg("🥳", f"[方案A-radio] 弹窗内真实选中（via={via}）"))
@@ -1946,12 +2001,26 @@ class DouYinBaseUploader(BaseVideoUploader):
             matched_cards = cards
             retry_n = 1
         for i in range(retry_n):
+            await self._raise_if_xingtu_card_abnormal(matched_cards.nth(i), query)
             via = await self._click_xingtu_card_radio(page, modal, matched_cards.nth(i))
             if via and await self._modal_radio_really_checked(modal):
                 douyin_logger.info(
                     _msg("🥳", f"[方案A-radio] 弹窗内真实选中（匹配第{i + 1}张, via={via}）")
                 )
                 return True
+
+        # 仍失败时再扫一遍弹窗：命中「任务异常」同样停用
+        try:
+            modal_text = await modal.inner_text(timeout=2000)
+        except Exception:
+            modal_text = ""
+        if "任务异常" in (modal_text or "") and (
+            query in (modal_text or "") or tail in (modal_text or "")
+        ):
+            reason = await self._extract_xingtu_abnormal_reason(cards.filter(has_text=query).first)
+            raise RuntimeError(
+                f"XINGTU_TASK_ABNORMAL:{query}:{reason or '发布页显示「任务异常」，已中止挂载'}"
+            )
 
         douyin_logger.warning(
             _msg(
@@ -1960,6 +2029,104 @@ class DouYinBaseUploader(BaseVideoUploader):
             )
         )
         return False
+
+    async def _extract_xingtu_abnormal_reason(self, card) -> str:
+        """尽量从灰标 title / aria / 悬停气泡抓取异常原因；没有则返回通用文案。"""
+        default = "发布页显示「任务异常」（平台未返回细分原因）"
+        if card is None:
+            return default
+        try:
+            if await card.count() <= 0:
+                return default
+        except Exception:
+            return default
+
+        # 1) 静态属性
+        try:
+            attr_reason = await card.evaluate(
+                """(el) => {
+                  const pick = (node) => {
+                    if (!node) return '';
+                    const keys = ['title','aria-label','data-title','data-tooltip',
+                      'data-content','data-original-title'];
+                    for (const k of keys) {
+                      const v = (node.getAttribute && node.getAttribute(k) || '').trim();
+                      if (v && v !== '任务异常') return v;
+                    }
+                    return '';
+                  };
+                  const nodes = [el, ...Array.from(el.querySelectorAll('*'))];
+                  for (const n of nodes) {
+                    const t = (n.innerText || n.textContent || '').replace(/\\s+/g,'');
+                    if (!t.includes('任务异常')) continue;
+                    const got = pick(n) || pick(n.parentElement);
+                    if (got) return got;
+                  }
+                  return '';
+                }"""
+            )
+            if attr_reason and str(attr_reason).strip():
+                return str(attr_reason).strip()[:500]
+        except Exception:
+            pass
+
+        # 2) 悬停灰标，读 tooltip
+        try:
+            badge = card.get_by_text("任务异常", exact=False).first
+            if await badge.count() > 0:
+                await badge.hover(timeout=1500)
+                await asyncio.sleep(0.35)
+                tip = await card.page.evaluate(
+                    """() => {
+                      const sels = [
+                        '.semi-tooltip-wrapper','.semi-tooltip-content',
+                        '.semi-popover-content','[role=\"tooltip\"]',
+                        '.ant-tooltip-inner','.el-tooltip__popper'
+                      ];
+                      for (const s of sels) {
+                        for (const n of document.querySelectorAll(s)) {
+                          const st = window.getComputedStyle(n);
+                          if (st.display === 'none' || st.visibility === 'hidden') continue;
+                          const text = (n.innerText || '').trim();
+                          if (text && text !== '任务异常') return text;
+                        }
+                      }
+                      return '';
+                    }"""
+                )
+                if tip and str(tip).strip():
+                    return str(tip).strip()[:500]
+        except Exception:
+            pass
+
+        # 3) 卡片内「任务异常」邻近文案
+        try:
+            text = await card.inner_text(timeout=1500)
+        except Exception:
+            text = ""
+        if text:
+            compact = " ".join(str(text).split())
+            idx = compact.find("任务异常")
+            if idx >= 0:
+                nearby = compact[max(0, idx - 40) : idx + 80].strip()
+                # 过滤纯标签，保留更长上下文作线索
+                if nearby and nearby != "任务异常":
+                    return f"发布页显示「任务异常」；卡片线索：{nearby}"[:500]
+        return default
+
+    async def _raise_if_xingtu_card_abnormal(self, card, query: str) -> None:
+        """卡片含「任务异常」时抛出约定错误码，供机会中心落库停用。"""
+        try:
+            text = await card.inner_text(timeout=2000)
+        except Exception:
+            return
+        if "任务异常" not in (text or ""):
+            return
+        reason = await self._extract_xingtu_abnormal_reason(card)
+        douyin_logger.error(
+            _msg("😵", f"星图任务异常，拒绝挂载 ID={query} reason={reason}")
+        )
+        raise RuntimeError(f"XINGTU_TASK_ABNORMAL:{query}:{reason}")
 
     async def _select_xingtu_via_suggest_option(self, page: Page, query: str) -> bool:
         """方案 B：旧版下拉联想项（semi-select-option / role=option 等）。"""
@@ -3671,51 +3838,63 @@ class DouYinVideo(DouYinBaseUploader):
                     await asyncio.sleep(0.5)
 
         await asyncio.sleep(1)
+
+        # 关键：先等视频传完，再填标题/话题/声明/星图。
+        # 大文件（100MB+）上传转码时若同时操作发布表单，Chromium 主线程易卡死，
+        # Playwright CDP 随后全部超时（曾见填完话题后探测上传状态连续超时）。
+        douyin_logger.info(_msg("⏳", "先等视频传完，再填标题/声明（避免上传中操作页面卡死）"))
+        upload_wait_deadline = time.time() + 3600
+        upload_probe_hangs = 0
+        while True:
+            if time.time() >= upload_wait_deadline:
+                raise RuntimeError("视频上传超时（超过 1 小时）")
+            try:
+                status = await asyncio.wait_for(
+                    _douyin_upload_status_js(page), timeout=8
+                )
+            except asyncio.TimeoutError:
+                upload_probe_hangs += 1
+                douyin_logger.warning(
+                    _msg(
+                        "⚠️",
+                        f"上传状态探测超时（页面可能卡死，连续{upload_probe_hangs}次）",
+                    )
+                )
+                # 连续 2 次（约 16s+）无响应即关掉浏览器重开，勿死等
+                if upload_probe_hangs >= 2:
+                    raise RuntimeError(DOUYIN_UPLOAD_NEED_RELAUNCH)
+                await asyncio.sleep(1)
+                continue
+            except Exception as probe_exc:
+                upload_probe_hangs += 1
+                douyin_logger.debug(
+                    _msg("🧍", f"上传状态探测异常（{upload_probe_hangs}）: {probe_exc}")
+                )
+                if upload_probe_hangs >= 3:
+                    raise RuntimeError(DOUYIN_UPLOAD_NEED_RELAUNCH)
+                await asyncio.sleep(2)
+                continue
+
+            upload_probe_hangs = 0
+            if status == "failed":
+                douyin_logger.error(
+                    _msg(
+                        "😵",
+                        "检测到视频上传失败，关闭浏览器后重新发布（不再同页点重新上传）",
+                    )
+                )
+                raise RuntimeError(DOUYIN_UPLOAD_NEED_RELAUNCH)
+            if status == "done":
+                douyin_logger.success(_msg("🥳", "视频已经传完啦"))
+                break
+            douyin_logger.info(_msg("🏃", "小人正在努力上传视频"))
+            await asyncio.sleep(2)
+
+        # 传完后再填文案（页面已稳定）
         douyin_logger.info(_msg("✍️", "小人开始填标题、描述和话题"))
         # 简介允许为空：只填话题；勿回退成标题，否则会把标题再写进简介区
         await self.fill_title_and_description(page, self.title, self.desc or "", self.tags)
         douyin_logger.info(_msg("🏷️", f"小人一共贴了 {len(self.tags)} 个话题"))
-
-        # ⚡ 前移自主声明设置：填完标题/话题就立即尝试（与视频上传并行，不等待上传完成）
-        # 根据用户 DOM 截图：发布页 DCFF > form-container 底部的「自主声明」区在文件写入后即可点击，
-        # 无需等上传完；同时发布页 DCFF 是滚动加载的，这里会先 scroll 到底部让元素渲染。
-        if await _douyin_has_self_declaration_pending(page):
-            try:
-                await page.evaluate("window.scrollTo(0, document.body.scrollHeight);")
-                await page.wait_for_timeout(300)
-            except Exception:
-                pass
-            douyin_logger.info(_msg("🧾", "并行设置自主声明（上传进行中同步执行，不等传完）"))
-            await self.set_self_declaration(page, must_succeed=False)  # 早期失败只记 warning，上传完后再补一次
-        else:
-            douyin_logger.info(_msg("🧾", "自主声明已设置/无需设置（未检测到「请选择自主声明」占位）"))
-
-        # 必须等视频传完再挂星图/设封面：传完前「选择封面」常不可用，星图弹层失败还会遮挡封面
-        # 失败文案「上传失败，重新上传」也含「重新上传」，必须先判失败，否则会误当成功去设封面，
-        # 进而狂弹「不支持的图片格式，只支持jpg, png, jpeg」。
-        upload_wait_deadline = time.time() + 3600
-        while True:
-            try:
-                if time.time() >= upload_wait_deadline:
-                    raise RuntimeError("视频上传超时（超过 1 小时）")
-                if await _douyin_video_upload_failed(page):
-                    douyin_logger.error(
-                        _msg(
-                            "😵",
-                            "检测到视频上传失败，关闭浏览器后重新发布（不再同页点重新上传）",
-                        )
-                    )
-                    raise RuntimeError(DOUYIN_UPLOAD_NEED_RELAUNCH)
-                if await _douyin_video_upload_succeeded(page):
-                    douyin_logger.success(_msg("🥳", "视频已经传完啦"))
-                    break
-                douyin_logger.info(_msg("🏃", "小人正在努力上传视频"))
-                await asyncio.sleep(2)
-            except RuntimeError:
-                raise
-            except Exception:
-                douyin_logger.debug(_msg("🧍", "小人还在等视频上传完成"))
-                await asyncio.sleep(2)
 
         if self.xingtu_task_id:
             douyin_logger.info(_msg("⭐", f"小人开始挂载星图任务: {self.xingtu_task_id}"))
@@ -3762,13 +3941,26 @@ class DouYinVideo(DouYinBaseUploader):
             pass
         await self.set_thumbnail(page)
 
-        # 上传完后的补调用：只有当 pending=true（仍显示「请选择自主声明」）才设置；
-        # 之前并行尝试已成功时此处直接跳过，避免入口 helper 因未命中旧文案报错中断 → 发布按钮永远走不到
-        if await _douyin_has_self_declaration_pending(page):
-            douyin_logger.info(_msg("🧾", "并行尝试未完成，上传完后补设自主声明"))
-            await self.set_self_declaration(page)  # must_succeed=True（默认）必选
+        # 视频传完后再设自主声明（上传中点声明易卡死，见上方延后说明）
+        try:
+            pending = await asyncio.wait_for(
+                _douyin_has_self_declaration_pending(page), timeout=20
+            )
+        except asyncio.TimeoutError:
+            douyin_logger.warning(_msg("⚠️", "检测自主声明状态超时，尝试直接设置"))
+            pending = True
+        if pending:
+            douyin_logger.info(_msg("🧾", "视频已传完，开始设置自主声明"))
+            try:
+                await asyncio.wait_for(
+                    self.set_self_declaration(page), timeout=60
+                )  # must_succeed=True
+            except asyncio.TimeoutError as exc:
+                raise RuntimeError(
+                    "设置自主声明超时（页面无响应），请重试发布"
+                ) from exc
         else:
-            douyin_logger.info(_msg("🧾", "自主声明已在并行阶段完成，无需重复设置（跳过补调）"))
+            douyin_logger.info(_msg("🧾", "自主声明已设置/无需设置，跳过"))
 
         third_part_element = '[class^="info"] > [class^="first-part"] div div.semi-switch'
         if await page.locator(third_part_element).count():
@@ -3817,8 +4009,21 @@ class DouYinVideo(DouYinBaseUploader):
                     "() => { document.querySelectorAll('.shepherd-element, .shepherd-modal-overlay-container').forEach(e => e.remove()); }"
                 )
                 # 自主声明未选时抖音会拦发布：补一次（已选则函数内会快速跳过）
-                if await _douyin_has_self_declaration_pending(page):
-                    await self.set_self_declaration(page)
+                try:
+                    need_decl = await asyncio.wait_for(
+                        _douyin_has_self_declaration_pending(page), timeout=15
+                    )
+                except asyncio.TimeoutError:
+                    need_decl = True
+                if need_decl:
+                    try:
+                        await asyncio.wait_for(
+                            self.set_self_declaration(page), timeout=45
+                        )
+                    except asyncio.TimeoutError:
+                        douyin_logger.warning(
+                            _msg("⚠️", "发布前补设自主声明超时，继续尝试点发布")
+                        )
 
                 # 点「下一步」优先：抖音两阶段发布页（填写信息 → 下一步 → 确认/发布），
                 # 如果页面有「下一步」则先点它，进入最终发布页后再等「发布」按钮出现
